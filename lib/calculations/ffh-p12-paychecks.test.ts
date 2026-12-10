@@ -425,7 +425,13 @@ test("engine dollars -> cents is exact and fails closed; income fingerprint chan
   assert.equal(dollarsToCents(1234.56), 123_456);
   assert.equal(dollarsToCents(0.1 + 0.2), 30);
   assert.equal(dollarsToCents(999_999_999_999.99), MAX_CENTS);
-  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.005, 1e13, 12_345_678.905, 999_999_999.995]) assert.throws(() => dollarsToCents(bad), PaycheckDataError, String(bad));
+  // This cent-aligned value has a non-integer `value * 100` in IEEE-754, but its canonical cents round-trip exactly.
+  assert.equal(dollarsToCents(608_536_990_683.82), 60_853_699_068_382);
+  for (const bad of [
+    -1, Number.NaN, Number.POSITIVE_INFINITY, 1.005, 1e13, 12_345_678.905, 999_999_999.995,
+    // Regression: a magnitude-relative tolerance used to accept these distinct fractional-cent values near MAX_CENTS.
+    999_999_999_999.9895, 999_999_999_999.9894,
+  ]) assert.throws(() => dollarsToCents(bad), PaycheckDataError, String(bad));
   const base = income();
   const fp = incomeFingerprint(base);
   assert.match(fp, /^[0-9a-f]{32}$/);

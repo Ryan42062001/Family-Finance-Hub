@@ -9,15 +9,18 @@ import { MAX_CENTS } from "../bills/schedule.ts";
 import { PaycheckDataError, type IncomeFact, type PaycheckPlanInput, type PlanStepFact, type SetAsideFact, type SpendingTreatment } from "./plan.ts";
 import type { PaySchedule } from "./schedule.ts";
 
-// An engine dollar figure -> exact cents, refusing anything that is not a whole, finite, in-range cent amount. The
-// tolerance is absolute (a thousandth of a cent): enough for binary floating point up to MAX_CENTS (ulp < 0.002 cents
-// there), never enough to round a real sub-cent value. (Pre-freeze review: a relative tolerance let large values with
-// sub-cent fractions through.)
-export const SUB_CENT_TOLERANCE = 1e-3;
+// An engine dollar figure -> exact cents, refusing anything that is not a whole, finite, in-range cent amount.
+// Compare the original value with the canonical dollar value reconstructed from the candidate integer cents. This
+// keeps the tolerance independent of magnitude: cent-aligned values at MAX_CENTS round-trip to the same Number, while
+// a distinct extreme sub-cent value cannot borrow a larger relative tolerance. The tiny fixed allowance is only for
+// ordinary arithmetic noise such as 0.1 + 0.2.
+export const SUB_CENT_TOLERANCE = 1e-6;
 export function dollarsToCents(value: number): number {
   if (!Number.isFinite(value) || value < 0) throw new PaycheckDataError("Invalid amount");
   const cents = Math.round(value * 100);
-  if (cents > MAX_CENTS || Math.abs(cents - value * 100) > Math.max(SUB_CENT_TOLERANCE, Number.EPSILON * cents * 4)) throw new PaycheckDataError("Invalid amount");
+  const canonicalDollars = cents / 100;
+  const distanceFromCanonicalCents = Math.abs(value - canonicalDollars) * 100;
+  if (cents > MAX_CENTS || distanceFromCanonicalCents > SUB_CENT_TOLERANCE) throw new PaycheckDataError("Invalid amount");
   return cents;
 }
 
