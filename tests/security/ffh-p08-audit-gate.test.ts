@@ -67,10 +67,11 @@ test("FFH-P08 audit gate fails closed on unreadable npm output and malformed exc
   }
 });
 
-test("FFH-P08 checked-in exceptions are exactly the one approved, time-limited advisory", () => {
+// FFH-P12 (2026-12-10): the approved picomatch exception no longer matches any advisory (the gate requires removing a
+// stale exception), so none is checked in. A new exception still needs Ryan's approval.
+test("FFH-P08 checked-in exceptions: none (the approved picomatch one was retired once it stopped matching)", () => {
   const raw = JSON.parse(readFileSync(new URL("../../scripts/audit-exceptions.json", import.meta.url), "utf8"));
-  const list = parseExceptions(raw);
-  assert.deepEqual(list, [{ ghsa: PICO, package: "picomatch", expires: "2027-01-18" }]);
+  assert.deepEqual(parseExceptions(raw), []);
 });
 
 test("FFH-P08 CI runs the audit gate in fast and full-phase and no longer relies on a bare npm audit", () => {
