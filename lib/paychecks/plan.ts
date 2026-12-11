@@ -25,7 +25,7 @@ export class PaycheckDataError extends Error {}
 export type IncomeFact = { id: string; name: string; ownerName: string | null; monthlyCents: number; isActive: boolean; isVariable: boolean };
 export type SpendingTreatment = "required" | "discretionary";
 export type PlanStepFact = { id: string; rank: number; title: string; stateLabel: string; monthlyCents: number };
-export type SetAsideFact = { expenseId: string; cycleDue: IsoDate; reservedCents: number };
+export type SetAsideFact = { expenseId: string; cycleDue: IsoDate; cycleAnchor: IsoDate; cycleRecurrence: Recurrence; reservedCents: number };
 
 export type PaycheckPlanInput = {
   today: IsoDate;
@@ -34,6 +34,7 @@ export type PaycheckPlanInput = {
   bills: BillInput[];
   expenseTreatment: Map<string, SpendingTreatment>; // every expense id -> the plan's own spending treatment
   steps: PlanStepFact[] | null; // the plan's steps with a monthly amount, in rank order; null = no plan available
+  planNeedsInformation: string[]; // engine facts that can materially change the plan; figures stay provisional
   setAsides: SetAsideFact[];
 };
 
@@ -75,6 +76,7 @@ export type Uncertainty =
   | { kind: "month_unapportioned"; month: IsoDate }
   | { kind: "income_mismatch" }
   | { kind: "unscheduled_income" }
+  | { kind: "plan_needs_information"; items: string[] }
   | { kind: "no_plan" };
 
 export type Outcome = "estimated_left" | "not_confirmed" | "shortfall";
@@ -161,7 +163,11 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
     }
   }
   const generateFrom = monthStart(today);
-  const generateTo = monthEnd(addDays(horizonEnd, LOOKAHEAD_DAYS));
+  // The cards stay inside the 60-day display horizon, but an explicitly saved later deposit still bounds the final
+  // shown paycheck. Otherwise known bills between the fixed lookahead and that deposit would silently disappear.
+  const defaultGenerateTo = monthEnd(addDays(horizonEnd, LOOKAHEAD_DAYS));
+  const latestSavedDeposit = active.reduce((latest, item) => item.schedule.nextDate > latest ? item.schedule.nextDate : latest, defaultGenerateTo);
+  const generateTo = monthEnd(latestSavedDeposit);
   const all: Deposit[] = [];
   for (const { schedule, income } of active) {
     depositDates(schedule, generateFrom, generateTo).forEach((date, index, dates) => {
@@ -222,7 +228,15 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
   }
 
   // ---- Bills ----------------------------------------------------------------------------------------------------
-  const setAsideFor = new Map(input.setAsides.map((s) => [`${s.expenseId}|${s.cycleDue}`, s.reservedCents]));
+  const currentExpenses = new Map(input.bills.filter((bill) => bill.kind === "expense").map((bill) => [bill.id, bill]));
+  // P11 context is valid only for the exact bill schedule the household confirmed. A changed anchor or recurrence
+  // requires review on Bills and must not be presented beside a P12 occurrence as if it still matched.
+  const setAsideFor = new Map(input.setAsides.flatMap((s) => {
+    const bill = currentExpenses.get(s.expenseId);
+    return bill && bill.anchor === s.cycleAnchor && bill.recurrence === s.cycleRecurrence
+      ? [[`${s.expenseId}|${s.cycleDue}`, s.reservedCents] as const]
+      : [];
+  }));
   const scheduledBills = input.bills.filter((b) => b.anchor !== null);
   function billsBetween(from: IsoDate, to: IsoDate, deposit: IsoDate | null): BillLine[] {
     if (to < from) return [];
@@ -249,6 +263,7 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
   const globalUncertainties: Uncertainty[] = [];
   if (reconciliation.some((r) => r.matches === false)) globalUncertainties.push({ kind: "income_mismatch" });
   if (unscheduledIncome.length) globalUncertainties.push({ kind: "unscheduled_income" });
+  if (input.planNeedsInformation.length) globalUncertainties.push({ kind: "plan_needs_information", items: [...input.planNeedsInformation] });
   if (input.steps === null) globalUncertainties.push({ kind: "no_plan" });
 
   // ---- Intervals: one per expected deposit date in the next 60 days ------------------------------------------------
@@ -256,11 +271,13 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
   const dates = [...new Set(shown.map((d) => d.date))];
   const intervals: Interval[] = dates.map((date) => {
     const deposits = shown.filter((d) => d.date === date);
-    const following = all.find((d) => d.date > date)?.date ?? null;
-    const endDate = following ? addDays(following, -1) : null;
-    const bills = billsBetween(date, endDate ?? horizonEnd, date);
-    const shares = monthShares.get(monthOf(date)) ?? null;
     const depositsCents = total(deposits.map((d) => d.cents));
+    // A $0 event is still shown, but it cannot end the coverage of a preceding funded paycheck. Only the next date
+    // with a positive expected deposit bounds bills; this keeps each known bill on exactly one funded interval.
+    const following = [...new Set(all.filter((d) => d.date > date && d.cents > 0).map((d) => d.date))][0] ?? null;
+    const endDate = depositsCents > 0 ? (following ? addDays(following, -1) : null) : date;
+    const bills = depositsCents > 0 ? billsBetween(date, endDate ?? horizonEnd, date) : [];
+    const shares = monthShares.get(monthOf(date)) ?? null;
     const billsCents = total(bills.map((b) => b.cents));
     const shareOf = (map: Map<string, number> | undefined) => total(deposits.map((d) => map?.get(d.key) ?? 0));
 
@@ -268,25 +285,36 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
       .map((key) => ({ key, label: ALLOWANCE_LABEL[key], cents: shares ? shareOf(shares.allowances.get(key)) : 0, items: allowanceItems[key].map((i) => i.name) }))
       .filter((a) => a.cents > 0);
     const allowancesCents = shares ? total(allowances.map((a) => a.cents)) : null;
-    const afterSpendingCents = depositsCents - billsCents - (allowancesCents ?? 0);
+    const afterSpendingCents = total([depositsCents, -billsCents, -(allowancesCents ?? 0)]);
 
     // Safeguard 3: the engine's order, each step's share of this paycheck, and how much of it is actually supportable.
     let available = afterSpendingCents;
     const stepLines: StepLine[] = shares ? steps.map((step) => {
       const shareCents = shareOf(shares.steps.get(step.id));
       const supportedCents = Math.max(0, Math.min(shareCents, available));
-      available -= shareCents;
+      available = total([available, -shareCents]);
       const coverage: StepCoverage = supportedCents >= shareCents ? "covered" : supportedCents > 0 ? "partly" : "not_covered";
       return { id: step.id, rank: step.rank, title: step.title, stateLabel: step.stateLabel, monthlyCents: step.monthlyCents, shareCents, supportedCents, coverage };
     }).filter((line) => line.shareCents > 0) : [];
     const stepsCents = shares ? total(stepLines.map((s) => s.shareCents)) : null;
-    const resultCents = afterSpendingCents - (stepsCents ?? 0);
+    const resultCents = total([afterSpendingCents, -(stepsCents ?? 0)]);
 
     const uncertainties: Uncertainty[] = [];
     for (const d of deposits) {
       if (d.variable) uncertainties.push({ kind: "variable", source: d.sourceName });
       if (d.frequency === "irregular") uncertainties.push({ kind: "irregular", source: d.sourceName });
       if (d.cents === 0) uncertainties.push({ kind: "zero_deposit", source: d.sourceName });
+    }
+    // Monthly shares depend on every deposit weight in that month, not only the deposit shown on this card. A
+    // variable or irregular sibling therefore makes this card's positive conclusion provisional too. Likewise, the
+    // next positive deposit determines which bills this card carries, so uncertainty in that boundary propagates.
+    const dependencies = [
+      ...all.filter((d) => monthOf(d.date) === monthOf(date)),
+      ...(following ? all.filter((d) => d.date === following) : []),
+    ];
+    for (const d of dependencies) {
+      if (d.variable) uncertainties.push({ kind: "variable", source: d.sourceName });
+      if (d.frequency === "irregular") uncertainties.push({ kind: "irregular", source: d.sourceName });
     }
     if (!endDate) uncertainties.push({ kind: "no_following_deposit", through: horizonEnd });
     if (!shares) uncertainties.push({ kind: "month_unapportioned", month: monthStart(date) });
@@ -299,7 +327,7 @@ export function buildPaycheckPlan(input: PaycheckPlanInput): PaycheckPlan {
     };
   });
 
-  const firstDate = intervals[0]?.date ?? null;
+  const firstDate = intervals.find((interval) => interval.depositsCents > 0)?.date ?? null;
   const preBills = billsBetween(today, firstDate ? addDays(firstDate, -1) : horizonEnd, null);
 
   // Three (or five) paychecks in a month: the month's plan amounts are shared, not multiplied.

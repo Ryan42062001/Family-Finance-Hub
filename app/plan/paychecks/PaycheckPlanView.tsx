@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { removePaySchedule, savePaySchedule, type ScheduleError, type ScheduleNotice } from "./actions";
-import { formatCents, MAX_DATE, MIN_DATE } from "@/lib/bills/schedule";
+import { MAX_DATE, MIN_DATE } from "@/lib/bills/schedule";
 import { FIELD_ERROR_TEXT, FIELD_OF_ERROR, type ScheduleField, type ScheduleFieldError } from "@/lib/paychecks/form";
 import { FREQUENCY_LABEL, PAY_FREQUENCIES, type PaySchedule } from "@/lib/paychecks/schedule";
 import type { BillLine, IncomeFact, Interval, PaycheckPlan, StepLine, Uncertainty } from "@/lib/paychecks/plan";
@@ -13,6 +13,12 @@ import type { BillLine, IncomeFact, Interval, PaycheckPlan, StepLine, Uncertaint
 export type ScheduleSetup = { income: IncomeFact; schedule: PaySchedule | null; fingerprint: string };
 export type ScheduleFeedback = { incomeId: string; notice: ScheduleNotice } | { incomeId: string; error: ScheduleError } | null;
 
+// Derived paycheck totals may legitimately exceed the maximum of one stored money field. They still must be exact,
+// safe integer cents; formatting must not reapply the per-row database limit and make the correction page unusable.
+const formatCents = (cents: number) => {
+  if (!Number.isSafeInteger(cents) || cents < 0) throw new RangeError("Invalid aggregate cents");
+  return `$${Math.floor(cents / 100).toLocaleString("en-US")}.${String(cents % 100).padStart(2, "0")}`;
+};
 const money = (cents: number) => (cents < 0 ? `−${formatCents(-cents)}` : formatCents(cents));
 const dateLabel = (iso: string) => new Date(`${iso}T00:00:00.000Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 const monthLabel = (iso: string) => new Date(`${iso}T00:00:00.000Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
@@ -26,6 +32,7 @@ function uncertaintyText(u: Uncertainty): string {
     case "month_unapportioned": return `No expected deposit in ${monthLabel(u.month)} can carry that month's spending and plan steps.`;
     case "income_mismatch": return "A paycheck schedule doesn't match its income's monthly amount. Reconcile it under Pay schedules.";
     case "unscheduled_income": return "Some income has no paycheck schedule, so it isn't in this timeline, but your plan counts it.";
+    case "plan_needs_information": return `Your plan still needs information that can change its recommendations: ${u.items.join("; ")}.`;
     case "no_plan": return "Your plan can't be worked out right now, so its steps aren't included.";
   }
 }

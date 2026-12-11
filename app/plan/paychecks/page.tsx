@@ -61,7 +61,10 @@ export default async function PaychecksPage({ searchParams }: PageProps) {
     let setAsides: SetAsideFact[] = [];
     let setAsideNote = false;
     try {
-      setAsides = (await loadSetAsides(supabase, householdId)).map((t) => ({ expenseId: t.expenseId, cycleDue: t.cycleDue, reservedCents: t.reservedCents }));
+      setAsides = (await loadSetAsides(supabase, householdId)).map((t) => ({
+        expenseId: t.expenseId, cycleDue: t.cycleDue, cycleAnchor: t.cycleAnchor,
+        cycleRecurrence: t.cycleRecurrence, reservedCents: t.reservedCents,
+      }));
     } catch (caught) {
       if (!(caught instanceof BillsDataError)) throw caught;
       setAsideNote = true;

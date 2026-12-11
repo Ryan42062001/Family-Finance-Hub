@@ -9,7 +9,7 @@ import { apportionCents } from "../paychecks/apportion.ts";
 import { depositDates, monthlyEquivalentOfDeposit, scheduleShapeError, type PaySchedule } from "../paychecks/schedule.ts";
 import { buildPaycheckPlan, PaycheckDataError, type IncomeFact, type PaycheckPlanInput, type PlanStepFact } from "../paychecks/plan.ts";
 import { parseScheduleForm } from "../paychecks/form.ts";
-import { dollarsToCents, incomeFacts, incomeFingerprint, planSteps, expenseTreatments, assemblePaycheckInput } from "../paychecks/inputs.ts";
+import { assertBillsMatchSnapshot, dollarsToCents, incomeFacts, incomeFingerprint, planSteps, expenseTreatments, assemblePaycheckInput } from "../paychecks/inputs.ts";
 import { buildMoneyPrioritySnapshot } from "./money-priority-snapshot.ts";
 import { buildBillsView, type BillInput } from "../bills/bills-view.ts";
 import { MAX_CENTS } from "../bills/schedule.ts";
@@ -26,7 +26,7 @@ const income = (over: Partial<IncomeFact> = {}): IncomeFact => ({ id: S1, name: 
 const bill = (over: Partial<BillInput> = {}): BillInput => ({ kind: "expense", id: "e1", name: "ZZ-Rent", paymentCents: 150_000, recurrence: "monthly", anchor: "2027-01-01", reminder: null, ...over });
 const step = (over: Partial<PlanStepFact> = {}): PlanStepFact => ({ id: "s1", rank: 1, title: "Build your emergency fund", stateLabel: "Recommended", monthlyCents: 100_000, ...over });
 const input = (over: Partial<PaycheckPlanInput> = {}): PaycheckPlanInput => ({
-  today: "2026-11-20", incomes: [income()], schedules: [sched()], bills: [], expenseTreatment: new Map(), steps: [], setAsides: [], ...over,
+  today: "2026-11-20", incomes: [income()], schedules: [sched()], bills: [], expenseTreatment: new Map(), steps: [], planNeedsInformation: [], setAsides: [], ...over,
 });
 
 // ---- Frequencies and calendar --------------------------------------------------------------------------------------
@@ -290,9 +290,66 @@ test("explicit $0 deposits are valid facts but can't carry shares or support a p
   assert.ok(plan.intervals[0].uncertainties.some((u) => u.kind === "zero_deposit"));
 });
 
+test("a zero-only deposit date never cuts a known bill away from the preceding funded paycheck", () => {
+  const plan = buildPaycheckPlan(input({
+    today: "2026-12-01",
+    incomes: [income({ monthlyCents: 100_000 }), income({ id: S2, name: "ZZ-Zero", monthlyCents: 0 })],
+    schedules: [
+      sched({ frequency: "monthly", nextDate: "2026-12-01", depositCents: 100_000 }),
+      sched({ id: "f2", incomeSourceId: S2, frequency: "monthly", nextDate: "2026-12-02", depositCents: 0 }),
+    ],
+    bills: [bill({ paymentCents: 80_000, anchor: "2026-12-03" })],
+    expenseTreatment: new Map([["e1", "required"]]),
+  }));
+  assert.deepEqual(plan.intervals[0].bills.map((b) => [b.name, b.date, b.cents]), [["ZZ-Rent", "2026-12-03", 80_000]]);
+  assert.equal(plan.intervals[0].resultCents, 20_000);
+  assert.equal(plan.intervals[1].depositsCents, 0);
+  assert.equal(plan.intervals[1].bills.length, 0, "bill is never moved to the zero-only event or counted twice");
+  assert.equal(plan.intervals[1].outcome, "not_confirmed");
+});
+
 test("variable income: estimates only, never a confident remainder", () => {
   const plan = buildPaycheckPlan(input({ incomes: [income({ isVariable: true })] }));
   assert.ok(plan.intervals.every((i) => i.outcome === "not_confirmed" && i.uncertainties.some((u) => u.kind === "variable")));
+});
+
+test("uncertain sibling deposits make every monthly share that depends on them unconfirmed", () => {
+  const plan = buildPaycheckPlan(input({
+    today: "2026-12-01",
+    incomes: [income({ monthlyCents: 100_000 }), income({ id: S2, name: "ZZ-Variable", monthlyCents: 100_000, isVariable: true })],
+    schedules: [
+      sched({ frequency: "monthly", nextDate: "2026-12-01", depositCents: 100_000 }),
+      sched({ id: "f2", incomeSourceId: S2, frequency: "monthly", nextDate: "2026-12-15", depositCents: 100_000 }),
+    ],
+    bills: [bill({ paymentCents: 160_000, anchor: null })],
+    expenseTreatment: new Map([["e1", "required"]]),
+  }));
+  assert.equal(plan.intervals[0].resultCents, 20_000);
+  assert.equal(plan.intervals[0].outcome, "not_confirmed");
+  assert.ok(plan.intervals[0].uncertainties.some((u) => u.kind === "variable" && u.source === "ZZ-Variable"));
+});
+
+test("engine missing-information facts keep every positive paycheck conclusion provisional", () => {
+  const plan = buildPaycheckPlan(input({ planNeedsInformation: ["Add insurance deductible information"] }));
+  assert.ok(plan.intervals.every((interval) => interval.outcome !== "estimated_left"));
+  assert.deepEqual(plan.globalUncertainties.find((u) => u.kind === "plan_needs_information"),
+    { kind: "plan_needs_information", items: ["Add insurance deductible information"] });
+});
+
+test("an explicitly saved later irregular deposit bounds bills beyond the fixed display lookahead", () => {
+  const plan = buildPaycheckPlan(input({
+    today: "2026-12-01",
+    incomes: [income({ monthlyCents: 0 }), income({ id: S2, name: "ZZ-Later", monthlyCents: 0 })],
+    schedules: [
+      sched({ frequency: "irregular", nextDate: "2026-12-01", depositCents: 100_000 }),
+      sched({ id: "f2", incomeSourceId: S2, frequency: "irregular", nextDate: "2027-04-01", depositCents: 100_000 }),
+    ],
+    bills: [bill({ paymentCents: 10_000, anchor: "2027-01-01" })],
+    expenseTreatment: new Map([["e1", "required"]]),
+  }));
+  assert.equal(plan.intervals.length, 1, "the later deposit is a boundary, not an extra card outside 60 days");
+  assert.equal(plan.intervals[0].endDate, "2027-03-31");
+  assert.deepEqual(plan.intervals[0].bills.map((b) => b.date), ["2027-01-01", "2027-02-01", "2027-03-01"]);
 });
 
 test("inactive income schedules and passed irregular dates are reported, not projected", () => {
@@ -311,12 +368,21 @@ test("P11 reported set-aside is shown next to the due bill only; the bill still 
   const insurance = bill({ id: "e9", name: "ZZ-Insurance", paymentCents: 120_000, recurrence: "yearly", anchor: "2026-12-10" });
   const base = input({ bills: [insurance], expenseTreatment: new Map([["e9", "required"]]) });
   const without = buildPaycheckPlan(base);
-  const withReserve = buildPaycheckPlan({ ...base, setAsides: [{ expenseId: "e9", cycleDue: "2026-12-10", reservedCents: 90_000 }] });
+  const withReserve = buildPaycheckPlan({ ...base, setAsides: [{ expenseId: "e9", cycleDue: "2026-12-10", cycleAnchor: "2026-12-10", cycleRecurrence: "yearly", reservedCents: 90_000 }] });
   const line = withReserve.intervals.find((i) => i.date === "2026-12-04")!.bills[0];
   assert.equal(line.setAsideCents, 90_000);
   assert.equal(line.cents, 120_000);
   const strip = (p: ReturnType<typeof buildPaycheckPlan>) => JSON.stringify(p, (k, v) => (k === "setAsideCents" ? undefined : v));
   assert.equal(strip(withReserve), strip(without), "nothing but the context line changes");
+});
+
+test("P11 set-aside context is hidden when the bill anchor or recurrence changed after confirmation", () => {
+  const insurance = bill({ id: "e9", name: "ZZ-Insurance", paymentCents: 120_000, recurrence: "monthly", anchor: "2026-12-10" });
+  const plan = buildPaycheckPlan(input({
+    bills: [insurance], expenseTreatment: new Map([["e9", "required"]]),
+    setAsides: [{ expenseId: "e9", cycleDue: "2026-12-10", cycleAnchor: "2026-12-10", cycleRecurrence: "yearly", reservedCents: 90_000 }],
+  }));
+  assert.equal(plan.intervals.find((i) => i.date === "2026-12-04")!.bills[0].setAsideCents, null);
 });
 
 test("total outflow per month = plan's monthly outflow: scheduled actuals + unscheduled allowances, nothing twice", () => {
@@ -416,9 +482,26 @@ test("income facts and spending treatments are copied from the snapshot without 
   const treatments = expenseTreatments(snapshot);
   for (const e of snapshot.expenses) assert.equal(treatments.get(e.id), e.cashFlowTreatment === "required" ? "required" : "discretionary");
   const plan = planFromRaw(exampleHouseholdRaw(), "2026-11-20");
-  const input = assemblePaycheckInput({ today: "2026-11-20", snapshot, plan, bills: [], schedules: [], setAsides: [] });
+  const snapshotBills: BillInput[] = [
+    ...snapshot.expenses.map((e) => ({ kind: "expense" as const, id: e.id, name: e.name, paymentCents: dollarsToCents(e.monthlyAmount), recurrence: "monthly" as const, anchor: null, reminder: null })),
+    ...snapshot.debts.map((d) => ({ kind: "debt" as const, id: d.id, name: d.name, paymentCents: dollarsToCents(d.minimumPayment), recurrence: "monthly" as const, anchor: null, reminder: null })),
+  ];
+  const input = assemblePaycheckInput({ today: "2026-11-20", snapshot, plan, bills: snapshotBills, schedules: [], setAsides: [] });
   assert.equal(input.incomes.length, snapshot.income.length);
+  assert.equal(input.planNeedsInformation.length, plan.ok ? plan.view.missingCount : 0);
   assert.equal(JSON.stringify(snapshot), before, "snapshot untouched");
+});
+
+test("independent engine and Bills reads must agree on every shared expense and debt fact", () => {
+  const snapshot = buildMoneyPrioritySnapshot(exampleHouseholdRaw());
+  const bills: BillInput[] = [
+    ...snapshot.expenses.map((e) => ({ kind: "expense" as const, id: e.id, name: e.name, paymentCents: dollarsToCents(e.monthlyAmount), recurrence: "monthly" as const, anchor: null, reminder: null })),
+    ...snapshot.debts.map((d) => ({ kind: "debt" as const, id: d.id, name: d.name, paymentCents: dollarsToCents(d.minimumPayment), recurrence: "monthly" as const, anchor: null, reminder: null })),
+  ];
+  assert.doesNotThrow(() => assertBillsMatchSnapshot(snapshot, bills));
+  assert.throws(() => assertBillsMatchSnapshot(snapshot, bills.map((b, index) => index ? b : { ...b, paymentCents: b.paymentCents + 1 })),
+    PaycheckDataError, "a mixed-time amount is refused instead of producing an invented surplus");
+  assert.throws(() => assertBillsMatchSnapshot(snapshot, bills.slice(1)), PaycheckDataError, "concurrent removal is refused");
 });
 
 test("engine dollars -> cents is exact and fails closed; income fingerprint changes with any income fact", () => {

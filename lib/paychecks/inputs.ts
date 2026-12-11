@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { MoneyPrioritySnapshot } from "../calculations/money-priority-snapshot.ts";
 import type { PlanResult } from "../plan/plan-result.ts";
 import type { BillInput } from "../bills/bills-view.ts";
-import { MAX_CENTS } from "../bills/schedule.ts";
+import { MAX_CENTS, monthlyEquivalentCents } from "../bills/schedule.ts";
 import { PaycheckDataError, type IncomeFact, type PaycheckPlanInput, type PlanStepFact, type SetAsideFact, type SpendingTreatment } from "./plan.ts";
 import type { PaySchedule } from "./schedule.ts";
 
@@ -46,9 +46,32 @@ export function planSteps(plan: PlanResult): PlanStepFact[] | null {
     .sort((a, b) => a.rank - b.rank);
 }
 
+function planNeedsInformation(plan: PlanResult): string[] {
+  if (!plan.ok) return [];
+  return plan.view.missing.flatMap((group) => group.items.map((item) => item.text));
+}
+
+// The engine snapshot and Bills loader are independent RLS reads. Refuse a mixed-time view when their shared
+// expense/debt facts differ; otherwise a concurrent edit could combine old recommendations with new bills and invent
+// a surplus that existed in neither coherent state. Due dates/reminders are Bills-only facts and do not participate.
+export function assertBillsMatchSnapshot(snapshot: MoneyPrioritySnapshot, bills: BillInput[]): void {
+  const expected = new Map<string, { kind: "expense" | "debt"; name: string; monthlyCents: number }>();
+  for (const expense of snapshot.expenses) expected.set(expense.id, { kind: "expense", name: expense.name, monthlyCents: dollarsToCents(expense.monthlyAmount) });
+  for (const debt of snapshot.debts) expected.set(debt.id, { kind: "debt", name: debt.name, monthlyCents: dollarsToCents(debt.minimumPayment) });
+  if (expected.size !== bills.length) throw new PaycheckDataError("Financial data changed while loading");
+  for (const bill of bills) {
+    const fact = expected.get(bill.id);
+    const monthlyCents = monthlyEquivalentCents(bill.paymentCents, bill.kind === "debt" ? "monthly" : bill.recurrence);
+    if (!fact || fact.kind !== bill.kind || fact.name !== bill.name || fact.monthlyCents !== monthlyCents) {
+      throw new PaycheckDataError("Financial data changed while loading");
+    }
+  }
+}
+
 export function assemblePaycheckInput(args: {
   today: string; snapshot: MoneyPrioritySnapshot; plan: PlanResult; bills: BillInput[]; schedules: PaySchedule[]; setAsides: SetAsideFact[];
 }): PaycheckPlanInput {
+  assertBillsMatchSnapshot(args.snapshot, args.bills);
   return {
     today: args.today,
     incomes: incomeFacts(args.snapshot),
@@ -56,6 +79,7 @@ export function assemblePaycheckInput(args: {
     bills: args.bills,
     expenseTreatment: expenseTreatments(args.snapshot),
     steps: planSteps(args.plan),
+    planNeedsInformation: planNeedsInformation(args.plan),
     setAsides: args.setAsides,
   };
 }
