@@ -9,7 +9,7 @@ import { loadPaySchedules, PaySchedulesUnavailableError } from "@/lib/supabase/p
 import { loadMoneyPrioritySnapshot } from "@/lib/supabase/money-priority-snapshot";
 import { MoneyPrioritySnapshotValidationError } from "@/lib/calculations/money-priority-snapshot";
 import { planFromSnapshot, todayUtc } from "@/lib/plan/plan-result";
-import { assemblePaycheckInput, incomeFacts, incomeFingerprint } from "@/lib/paychecks/inputs";
+import { assemblePaycheckInput, assertMoneySnapshotUnchanged, incomeFacts, incomeFingerprint } from "@/lib/paychecks/inputs";
 import { buildPaycheckPlan, PaycheckDataError, type PaycheckPlan, type SetAsideFact } from "@/lib/paychecks/plan";
 import { readSimpleMode } from "@/lib/profile/view-mode";
 import { resolveScenarioHouseholdAuthority } from "@/lib/scenarios/scenario-auth";
@@ -54,9 +54,11 @@ export default async function PaychecksPage({ searchParams }: PageProps) {
   // Everything is read fresh for this request and derived here; nothing on this page is stored except schedule facts.
   let loaded: Loaded;
   try {
-    const snapshot = await loadMoneyPrioritySnapshot(householdId);
-    const plan = planFromSnapshot(snapshot, today);
+    const snapshotBeforeBills = await loadMoneyPrioritySnapshot(householdId);
     const [bills, schedules] = await Promise.all([loadBills(supabase, householdId), loadPaySchedules(supabase, householdId)]);
+    const snapshot = await loadMoneyPrioritySnapshot(householdId);
+    assertMoneySnapshotUnchanged(snapshotBeforeBills, snapshot);
+    const plan = planFromSnapshot(snapshot, today);
     // P11 context only. If it can't be read, the plan is still correct without it (it never changes any amount).
     let setAsides: SetAsideFact[] = [];
     let setAsideNote = false;

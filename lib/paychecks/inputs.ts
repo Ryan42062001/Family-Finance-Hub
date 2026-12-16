@@ -15,14 +15,19 @@ import type { PaySchedule } from "./schedule.ts";
 // a distinct extreme sub-cent value cannot borrow a larger relative tolerance. The tiny fixed allowance is only for
 // ordinary arithmetic noise such as 0.1 + 0.2.
 export const SUB_CENT_TOLERANCE = 1e-6;
-export function dollarsToCents(value: number): number {
+function dollarsToCanonicalCents(value: number, maximum: number): number {
   if (!Number.isFinite(value) || value < 0) throw new PaycheckDataError("Invalid amount");
   const cents = Math.round(value * 100);
   const canonicalDollars = cents / 100;
   const distanceFromCanonicalCents = Math.abs(value - canonicalDollars) * 100;
-  if (cents > MAX_CENTS || distanceFromCanonicalCents > SUB_CENT_TOLERANCE) throw new PaycheckDataError("Invalid amount");
+  if (!Number.isSafeInteger(cents) || cents > maximum || distanceFromCanonicalCents > SUB_CENT_TOLERANCE) throw new PaycheckDataError("Invalid amount");
   return cents;
 }
+export const dollarsToCents = (value: number): number => dollarsToCanonicalCents(value, MAX_CENTS);
+
+// A plan step can be derived from several valid stored rows and therefore exceed one database money field. Keep the
+// same exact-cent rule, but allow the full safe-integer aggregate range rather than applying the per-row limit.
+export const aggregateDollarsToCents = (value: number): number => dollarsToCanonicalCents(value, Number.MAX_SAFE_INTEGER);
 
 export function incomeFacts(snapshot: MoneyPrioritySnapshot): IncomeFact[] {
   const people = new Map(snapshot.people.map((p) => [p.id, p.displayName]));
@@ -42,7 +47,7 @@ export function planSteps(plan: PlanResult): PlanStepFact[] | null {
   if (!plan.ok) return null;
   return plan.view.steps
     .filter((s) => s.monthlyAmount !== null && s.monthlyAmount > 0)
-    .map((s) => ({ id: s.id, rank: s.rank, title: s.title, stateLabel: s.stateLabel, monthlyCents: dollarsToCents(s.monthlyAmount as number) }))
+    .map((s) => ({ id: s.id, rank: s.rank, title: s.title, stateLabel: s.stateLabel, monthlyCents: aggregateDollarsToCents(s.monthlyAmount as number) }))
     .sort((a, b) => a.rank - b.rank);
 }
 
@@ -66,6 +71,14 @@ export function assertBillsMatchSnapshot(snapshot: MoneyPrioritySnapshot, bills:
       throw new PaycheckDataError("Financial data changed while loading");
     }
   }
+}
+
+// A Bills read cannot share a database transaction with the canonical engine loader through the hosted client. Read
+// the complete engine snapshot on both sides of that independent request and require exact stability. Comparing the
+// full normalized contract catches changes (essential/discretionary treatment, balances, insurance facts, etc.) that
+// may alter recommendations even when a bill's monthly equivalent happens to stay the same.
+export function assertMoneySnapshotUnchanged(before: MoneyPrioritySnapshot, after: MoneyPrioritySnapshot): void {
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new PaycheckDataError("Financial data changed while loading");
 }
 
 export function assemblePaycheckInput(args: {

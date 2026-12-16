@@ -4,7 +4,7 @@ import { removePaySchedule, savePaySchedule, type ScheduleError, type ScheduleNo
 import { MAX_DATE, MIN_DATE } from "@/lib/bills/schedule";
 import { FIELD_ERROR_TEXT, FIELD_OF_ERROR, type ScheduleField, type ScheduleFieldError } from "@/lib/paychecks/form";
 import { FREQUENCY_LABEL, PAY_FREQUENCIES, type PaySchedule } from "@/lib/paychecks/schedule";
-import type { BillLine, IncomeFact, Interval, PaycheckPlan, StepLine, Uncertainty } from "@/lib/paychecks/plan";
+import { simpleLaterShortfalls, simplePrimaryInterval, type BillLine, type IncomeFact, type Interval, type PaycheckPlan, type StepLine, type Uncertainty } from "@/lib/paychecks/plan";
 
 // FFH-P12 per-paycheck plan (issue #203). Server-rendered; native controls; no client script. Wording rules:
 // deposits are "expected", plan amounts are "recommended", a positive remainder is "estimated" (and only when nothing
@@ -49,7 +49,7 @@ function BillItem({ bill }: { bill: BillLine }) {
   return <li>
     <span>{dateLabel(bill.date)}</span><span>{bill.name}</span><b>{formatCents(bill.cents)}</b>
     {bill.dueOnPayday ? <small className="paycheck-flag">Due on payday: the deposit may not clear before this is due.</small> : null}
-    {bill.nextMonth ? <small className="paycheck-flag">Due next month, before the following deposit, so it comes from this paycheck.</small> : null}
+    {bill.nextMonth ? <small className="paycheck-flag">Due in a later month, before the following deposit, so it comes from this paycheck.</small> : null}
     {bill.recurrence !== "monthly" ? <small className="muted">The full {bill.recurrence === "yearly" ? "yearly" : "every-3-months"} amount is due on this date (your plan budgets {formatCents(bill.monthlyCents)}/mo for it; that monthly amount isn&apos;t counted again here).</small> : null}
     {bill.setAsideCents !== null ? <small className="muted">You reported {formatCents(bill.setAsideCents)} set aside for this bill. Context only: it isn&apos;t checked against any account and isn&apos;t subtracted here.</small> : null}
   </li>;
@@ -74,11 +74,14 @@ function IntervalCard({ interval, open, simple }: { interval: Interval; open: bo
         <span className={`paycheck-badge paycheck-badge-${interval.outcome}`}>{interval.outcome === "shortfall" ? `Shortfall ${money(interval.resultCents)}` : interval.outcome === "not_confirmed" ? "Not confirmed" : `About ${formatCents(interval.resultCents)} left`}</span>
       </summary>
       <div className="paycheck-card-body">
-        <p className="muted">{interval.endDate ? <>Covers {dateLabel(interval.date)} to {dateLabel(interval.endDate)}, the day before the next expected deposit.</> : <>No following deposit is expected yet.</>}</p>
+        <p className="muted">{interval.depositsCents === 0
+          ? <>This $0 expected-deposit event doesn&apos;t start a bill-coverage period. Bills stay with the preceding funded paycheck or with pre-payday obligations.</>
+          : interval.endDate ? <>Covers {dateLabel(interval.date)} to {dateLabel(interval.endDate)}, the day before the next positive expected deposit.</> : <>No following positive deposit is expected yet.</>}</p>
         <h3 className="paycheck-subhead">Expected deposits</h3>
         <ul className="paycheck-lines">{interval.deposits.map((d) => <li key={d.key}><span>{d.sourceName}{d.ownerName ? ` (${d.ownerName})` : ""}</span><span className="muted">{FREQUENCY_LABEL[d.frequency]}</span><b>{formatCents(d.cents)}</b></li>)}</ul>
-        <h3 className="paycheck-subhead">Bills due before the next deposit <span className="muted">({formatCents(interval.billsCents)})</span></h3>
-        {interval.bills.length ? <ul className="bill-occurrences">{interval.bills.map((b) => <BillItem key={`${b.kind}-${b.billId}-${b.date}`} bill={b} />)}</ul> : <p className="muted">No scheduled bills in this period.</p>}
+        <h3 className="paycheck-subhead">{interval.depositsCents === 0 ? "Bills assigned to this $0 event" : "Bills due before the next positive deposit"} <span className="muted">({formatCents(interval.billsCents)})</span></h3>
+        {interval.bills.length ? <ul className="bill-occurrences">{interval.bills.map((b) => <BillItem key={`${b.kind}-${b.billId}-${b.date}`} bill={b} />)}</ul>
+          : <p className="muted">{interval.depositsCents === 0 ? "No bills are assigned to a $0 expected-deposit event." : "No scheduled bills in this period."}</p>}
         <h3 className="paycheck-subhead">Everyday spending (monthly averages, this paycheck&apos;s share)</h3>
         {interval.allowancesCents === null ? <p className="paycheck-flag">Can&apos;t be worked out: no deposit this month can carry it.</p>
           : interval.allowances.length ? <ul className="paycheck-lines">{interval.allowances.map((a) => <li key={a.key}><span>{a.label}</span><b>{formatCents(a.cents)}</b></li>)}</ul>
@@ -104,7 +107,7 @@ function IntervalCard({ interval, open, simple }: { interval: Interval; open: bo
   </li>;
 }
 
-function Warnings({ plan, setups }: { plan: PaycheckPlan; setups: ScheduleSetup[] }) {
+function Warnings({ plan, setups, simple }: { plan: PaycheckPlan; setups: ScheduleSetup[]; simple: boolean }) {
   const items: Array<{ key: string; node: ReactNode }> = [];
   if (plan.prePayday.bills.length) items.push({ key: "pre", node: <>Bills due before {plan.prePayday.until ? <>the first expected deposit ({dateLabel(plan.prePayday.until)})</> : "any expected deposit"}: <b>{formatCents(plan.prePayday.totalCents)}</b>. No expected paycheck covers them.</> });
   for (const r of plan.reconciliation) if (r.matches === false) items.push({ key: `mm-${r.sourceId}`, node: <>Income mismatch for <b>{r.sourceName}</b>: {formatCents(r.depositCents)} {FREQUENCY_LABEL[r.frequency].toLowerCase()} is about {formatCents(r.equivalentCents!)} a month, but its monthly amount is {formatCents(r.monthlyCents)}. Your plan uses the monthly amount; check which is right.</> });
@@ -112,6 +115,20 @@ function Warnings({ plan, setups }: { plan: PaycheckPlan; setups: ScheduleSetup[
   for (const name of plan.passedIrregular) items.push({ key: `passed-${name}`, node: <>The expected date for {name} has passed. Enter the next expected deposit.</> });
   for (const name of plan.inactiveScheduled) items.push({ key: `inactive-${name}`, node: <>{name} is marked inactive in Financial profile, so its schedule isn&apos;t used.</> });
   for (const m of plan.unsharedMonths) if (m.stepsCents || m.allowancesCents) items.push({ key: `month-${m.month}`, node: <>{monthLabel(m.month)}: {m.reason === "no_deposits" ? "no expected deposit is known" : "every expected deposit is $0.00"}, so {formatCents(m.stepsCents)} of plan steps and {formatCents(m.allowancesCents)} of everyday spending have no paycheck to come from.</> });
+  const missing = plan.globalUncertainties.find((u): u is Extract<Uncertainty, { kind: "plan_needs_information" }> => u.kind === "plan_needs_information");
+  if (missing) items.push({ key: "plan-missing", node: <>Your plan still needs information that can change its recommendations: {missing.items.join("; ")}.</> });
+  if (simple) {
+    const laterShortfalls = simpleLaterShortfalls(plan);
+    if (laterShortfalls.length) items.push({ key: "later-shortfalls", node: <>
+      <b>Later expected shortfall{laterShortfalls.length === 1 ? "" : "s"}:</b>{" "}
+      {laterShortfalls.map((shortfall) => `${dateLabel(shortfall.date)} ${money(shortfall.cents)}`).join("; ")}.
+      {" "}<Link href="/plan/paychecks?view=detailed">See every expected paycheck.</Link>
+    </> });
+    const laterTiming = plan.intervals.slice(1).flatMap((interval) => interval.uncertainties)
+      .filter((u): u is Extract<Uncertainty, { kind: "variable" | "irregular" }> => u.kind === "variable" || u.kind === "irregular");
+    const timingSources = [...new Set(laterTiming.map((u) => u.source))];
+    if (timingSources.length) items.push({ key: "later-timing", node: <>Later expected pay is uncertain for {timingSources.join(", ")}. <Link href="/plan/paychecks?view=detailed">Review the detailed timeline.</Link></> });
+  }
   if (!plan.planAvailable) items.push({ key: "plan", node: <>Your plan can&apos;t be worked out right now, so its steps aren&apos;t included. <Link href="/plan">Open Your plan</Link>.</> });
   if (!setups.length) items.push({ key: "noincome", node: <>No income is recorded yet. <Link href="/financial-profile#income">Add income in Financial profile</Link>.</> });
   if (!items.length) return null;
@@ -121,7 +138,7 @@ function Warnings({ plan, setups }: { plan: PaycheckPlan; setups: ScheduleSetup[
 }
 
 function NextSummary({ plan }: { plan: PaycheckPlan }) {
-  const next = plan.intervals[0];
+  const next = simplePrimaryInterval(plan);
   if (!next) return null;
   return <section className="plan-badges paycheck-summary" aria-label="Next expected paycheck">
     <article className="bento-card"><p className="metric-label">Next expected deposit</p><strong className="bento-number">{formatCents(next.depositsCents)}</strong><span className="bento-caption">{dateLabel(next.date)} · {next.deposits.map((d) => d.sourceName).join(" + ")}</span></article>
@@ -163,7 +180,7 @@ function ScheduleForm({ setup, feedback }: { setup: ScheduleSetup; feedback: Sch
       <input type="hidden" name="income_fp" value={setup.fingerprint} />
       {schedule ? <><input type="hidden" name="schedule_id" value={schedule.id} /><input type="hidden" name="version" value={schedule.version} /></> : null}
       {formError && feedback && "error" in feedback && feedback.error !== "confirm_missing" ? <p className="form-error" role="alert">{formError}</p> : null}
-      {schedule ? <p className="muted">Enter all the details again; nothing is filled in for you. Currently: {FREQUENCY_LABEL[schedule.frequency].toLowerCase()}, {formatCents(schedule.depositCents)} per deposit, next {dateLabel(schedule.nextDate)}{schedule.dayOne ? `, paydays ${schedule.dayOne} and ${schedule.dayTwo}` : ""}.</p> : null}
+      {schedule ? <p className="muted">Enter all the details again; nothing is filled in for you. Currently: {FREQUENCY_LABEL[schedule.frequency].toLowerCase()}, {formatCents(schedule.depositCents)} per deposit, saved date {dateLabel(schedule.nextDate)}{schedule.dayOne ? `, paydays ${schedule.dayOne} and ${schedule.dayTwo}` : ""}.</p> : null}
       <fieldset className="choice choice-pills" aria-describedby={described("frequency")} aria-invalid={err("frequency") ? true : undefined}>
         <legend>How often does this pay arrive?</legend>
         <div className="choice-options">
@@ -252,7 +269,7 @@ function Schedules({ plan, setups, canEdit, feedback }: { plan: PaycheckPlan; se
           <div><dt>Monthly amount in your plan</dt><dd>{formatCents(income.monthlyCents)}/mo{income.isVariable ? <small className="muted"> · varies</small> : null}</dd></div>
           {schedule ? <>
             <div><dt>Expected take-home per deposit</dt><dd>{formatCents(schedule.depositCents)}</dd></div>
-            <div><dt>Next expected deposit</dt><dd>{dateLabel(schedule.nextDate)}{schedule.dayOne ? <small className="muted"> · paydays {schedule.dayOne} and {schedule.dayTwo}</small> : null}</dd></div>
+            <div><dt>Saved expected-deposit date</dt><dd>{dateLabel(schedule.nextDate)}{schedule.dayOne ? <small className="muted"> · paydays {schedule.dayOne} and {schedule.dayTwo}</small> : null}</dd></div>
           </> : null}
           {r ? <div><dt>Schedule as a monthly amount</dt><dd>{r.equivalentCents === null ? <small className="muted">Not compared: {r.rule}</small> : <>{formatCents(r.equivalentCents)}/mo <small className="muted">({r.rule})</small>{r.matches ? <small> · matches</small> : <small className="paycheck-flag"> · differs by {formatCents(Math.abs(r.equivalentCents - r.monthlyCents))}</small>}</>}</dd></div> : null}
         </dl>
@@ -286,8 +303,9 @@ function ReserveContext({ plan, setAsideNote }: { plan: PaycheckPlan; setAsideNo
 
 export function PaycheckPlanView({ plan, setups, canEdit, simple, feedback, setAsideNote }: { plan: PaycheckPlan; setups: ScheduleSetup[]; canEdit: boolean; simple: boolean; feedback: ScheduleFeedback; setAsideNote: boolean }) {
   const later = simple ? [] : plan.intervals;
+  const simplePrimary = simplePrimaryInterval(plan);
   return <>
-    <Warnings plan={plan} setups={setups} />
+    <Warnings plan={plan} setups={setups} simple={simple} />
     {!plan.hasSchedules ? <section className="bento-card" role="status"><strong>Add a pay schedule to see your paychecks</strong><p>Tell us how often each income arrives, the expected take-home amount of one deposit and the next date. Nothing is filled in for you.</p>{simple ? <Link className="secondary-button" href="/plan/paychecks?view=detailed#schedules">Set up paychecks</Link> : null}</section> : null}
     <NextSummary plan={plan} />
     <PrePayday plan={plan} />
@@ -295,7 +313,7 @@ export function PaycheckPlanView({ plan, setups, canEdit, simple, feedback, setA
       <h2 id="timeline-heading">{simple ? "Your next paycheck" : `Expected paychecks, ${dateLabel(plan.today)} to ${dateLabel(plan.horizonEnd)}`}</h2>
       {plan.extraPaycheckMonths.length && !simple ? <p className="muted">{plan.extraPaycheckMonths.map((m) => `${monthLabel(m.month)} has ${m.count} expected deposits from ${m.source}`).join("; ")}. That month&apos;s plan amounts are shared across them, not added again.</p> : null}
       <ol className="paycheck-timeline">
-        {(simple ? plan.intervals.slice(0, 1) : later).map((interval, index) => <IntervalCard key={interval.date} interval={interval} open={index === 0} simple={simple} />)}
+        {(simple ? (simplePrimary ? [simplePrimary] : []) : later).map((interval, index) => <IntervalCard key={interval.date} interval={interval} open={index === 0} simple={simple} />)}
       </ol>
       {simple && plan.intervals.length > 1 ? <p><Link href="/plan/paychecks?view=detailed">See all {plan.intervals.length} expected paychecks</Link></p> : null}
     </section> : null}

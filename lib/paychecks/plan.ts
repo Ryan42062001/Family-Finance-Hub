@@ -129,6 +129,18 @@ export type PaycheckPlan = {
   globalUncertainties: Uncertainty[];
 };
 
+// Simple view keeps one full card, but it must never conceal a known negative later in the same 60-day plan.
+export function simplePrimaryInterval(plan: PaycheckPlan): Interval | undefined {
+  return plan.intervals.find((interval) => interval.depositsCents > 0) ?? plan.intervals[0];
+}
+
+export function simpleLaterShortfalls(plan: PaycheckPlan): Array<{ date: IsoDate; cents: number }> {
+  const primary = simplePrimaryInterval(plan);
+  const index = primary ? plan.intervals.indexOf(primary) : -1;
+  return plan.intervals.slice(index + 1).filter((interval) => interval.resultCents < 0)
+    .map((interval) => ({ date: interval.date, cents: interval.resultCents }));
+}
+
 const ALLOWANCE_LABEL: Record<AllowanceKey, string> = {
   required: "Required spending without a due date (monthly average)",
   discretionary: "Flexible spending (monthly average)",

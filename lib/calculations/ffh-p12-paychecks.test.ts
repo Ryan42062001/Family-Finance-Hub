@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { apportionCents } from "../paychecks/apportion.ts";
 import { depositDates, monthlyEquivalentOfDeposit, scheduleShapeError, type PaySchedule } from "../paychecks/schedule.ts";
-import { buildPaycheckPlan, PaycheckDataError, type IncomeFact, type PaycheckPlanInput, type PlanStepFact } from "../paychecks/plan.ts";
+import { buildPaycheckPlan, PaycheckDataError, simpleLaterShortfalls, simplePrimaryInterval, type IncomeFact, type PaycheckPlanInput, type PlanStepFact } from "../paychecks/plan.ts";
 import { parseScheduleForm } from "../paychecks/form.ts";
-import { assertBillsMatchSnapshot, dollarsToCents, incomeFacts, incomeFingerprint, planSteps, expenseTreatments, assemblePaycheckInput } from "../paychecks/inputs.ts";
+import { aggregateDollarsToCents, assertBillsMatchSnapshot, assertMoneySnapshotUnchanged, dollarsToCents, incomeFacts, incomeFingerprint, planSteps, expenseTreatments, assemblePaycheckInput } from "../paychecks/inputs.ts";
 import { buildMoneyPrioritySnapshot } from "./money-priority-snapshot.ts";
 import { buildBillsView, type BillInput } from "../bills/bills-view.ts";
 import { MAX_CENTS } from "../bills/schedule.ts";
@@ -308,6 +308,34 @@ test("a zero-only deposit date never cuts a known bill away from the preceding f
   assert.equal(plan.intervals[1].outcome, "not_confirmed");
 });
 
+test("Simple view alert data never hides a later known shortfall, including after a leading $0 event", () => {
+  const ordinary = buildPaycheckPlan(input({
+    today: "2026-12-01",
+    incomes: [income({ monthlyCents: 200_000 })],
+    schedules: [sched({ frequency: "semimonthly", nextDate: "2026-12-01", dayOne: 1, dayTwo: 15, depositCents: 100_000 })],
+    bills: [bill({ paymentCents: 150_000, anchor: "2026-12-17" })],
+    expenseTreatment: new Map([["e1", "required"]]),
+    steps: [step({ monthlyCents: 50_000 })],
+  }));
+  assert.equal(ordinary.intervals[0].resultCents, 75_000);
+  assert.deepEqual(simpleLaterShortfalls(ordinary)[0], { date: "2026-12-15", cents: -75_000 });
+
+  const leadingZero = buildPaycheckPlan(input({
+    today: "2026-12-01",
+    incomes: [income({ monthlyCents: 100_000 }), income({ id: S2, name: "ZZ-Funded", monthlyCents: 100_000 })],
+    schedules: [
+      sched({ frequency: "irregular", nextDate: "2026-12-01", depositCents: 0 }),
+      sched({ id: "f2", incomeSourceId: S2, frequency: "monthly", nextDate: "2026-12-02", depositCents: 100_000 }),
+    ],
+    bills: [bill({ paymentCents: 150_000, anchor: "2026-12-03" })],
+    expenseTreatment: new Map([["e1", "required"]]),
+  }));
+  assert.equal(leadingZero.intervals[0].resultCents, 0);
+  assert.equal(simplePrimaryInterval(leadingZero)?.date, "2026-12-02", "Simple view selects the first positive expected paycheck, not a $0 event");
+  assert.equal(simplePrimaryInterval(leadingZero)?.resultCents, -50_000);
+  assert.deepEqual(simpleLaterShortfalls(leadingZero), [{ date: "2027-01-02", cents: -50_000 }]);
+});
+
 test("variable income: estimates only, never a confident remainder", () => {
   const plan = buildPaycheckPlan(input({ incomes: [income({ isVariable: true })] }));
   assert.ok(plan.intervals.every((i) => i.outcome === "not_confirmed" && i.uncertainties.some((u) => u.kind === "variable")));
@@ -504,6 +532,19 @@ test("independent engine and Bills reads must agree on every shared expense and 
   assert.throws(() => assertBillsMatchSnapshot(snapshot, bills.slice(1)), PaycheckDataError, "concurrent removal is refused");
 });
 
+test("a full engine snapshot change is refused even when a bill keeps the same monthly equivalent", () => {
+  const before = buildMoneyPrioritySnapshot(exampleHouseholdRaw());
+  const after = structuredClone(before);
+  assert.ok(after.expenses.length > 0);
+  after.expenses[0].cashFlowTreatment = after.expenses[0].cashFlowTreatment === "required" ? "discretionary" : "required";
+  after.expenses[0].isEssential = !after.expenses[0].isEssential;
+  // The amount, id and name deliberately remain identical: the narrow shared-bill check alone would not detect this
+  // engine-policy change, but the before/after authoritative snapshot gate must.
+  assert.equal(after.expenses[0].monthlyAmount, before.expenses[0].monthlyAmount);
+  assert.throws(() => assertMoneySnapshotUnchanged(before, after), PaycheckDataError);
+  assert.doesNotThrow(() => assertMoneySnapshotUnchanged(before, structuredClone(before)));
+});
+
 test("engine dollars -> cents is exact and fails closed; income fingerprint changes with any income fact", () => {
   assert.equal(dollarsToCents(1234.56), 123_456);
   assert.equal(dollarsToCents(0.1 + 0.2), 30);
@@ -519,4 +560,10 @@ test("engine dollars -> cents is exact and fails closed; income fingerprint chan
   const fp = incomeFingerprint(base);
   assert.match(fp, /^[0-9a-f]{32}$/);
   for (const changed of [{ monthlyCents: 433_334 }, { isActive: false }, { isVariable: true }, { name: "ZZ-Other" }]) assert.notEqual(incomeFingerprint({ ...base, ...changed }), fp);
+});
+
+test("derived plan aggregates may exceed one stored money row but remain exact safe-integer cents", () => {
+  assert.equal(aggregateDollarsToCents(1_000_000_000_000), 100_000_000_000_000);
+  assert.throws(() => aggregateDollarsToCents(1_000_000_000_000.005), PaycheckDataError);
+  assert.throws(() => aggregateDollarsToCents(Number.MAX_SAFE_INTEGER / 100 + 1), PaycheckDataError);
 });

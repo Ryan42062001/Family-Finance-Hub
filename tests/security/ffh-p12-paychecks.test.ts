@@ -13,6 +13,7 @@ const actions = read("app/plan/paychecks/actions.ts");
 const page = read("app/plan/paychecks/page.tsx");
 const view = read("app/plan/paychecks/PaycheckPlanView.tsx");
 const loader = read("lib/supabase/paychecks.ts");
+const snapshotLoader = read("lib/supabase/money-priority-snapshot.ts");
 
 function files(dir: string): string[] {
   return readdirSync(join(root, dir)).flatMap((name) => {
@@ -115,6 +116,18 @@ test("page: server authority, allowlisted URL feedback, entry from Your plan, no
   assert.doesNotMatch(read("app/plan/page.tsx"), /loadPaySchedules/);
   // Proxy still protects it (no public exception).
   assert.doesNotMatch(read("lib/supabase/proxy.ts"), /paychecks|zz-preview/);
+});
+
+test("page: independent Bills read is bracketed by fresh full engine snapshots", () => {
+  assert.match(page, /snapshotBeforeBills = await loadMoneyPrioritySnapshot/);
+  assert.match(page, /\[bills, schedules\] = await Promise\.all\(\[loadBills/);
+  assert.match(page, /snapshot = await loadMoneyPrioritySnapshot/);
+  assert.match(page, /assertMoneySnapshotUnchanged\(snapshotBeforeBills, snapshot\)/);
+  assert.ok(page.indexOf("snapshotBeforeBills =") < page.indexOf("[bills, schedules] ="));
+  assert.ok(page.indexOf("[bills, schedules] =") < page.indexOf("snapshot = await loadMoneyPrioritySnapshot"));
+  assert.ok(page.indexOf("snapshot = await loadMoneyPrioritySnapshot") < page.indexOf("assertMoneySnapshotUnchanged(snapshotBeforeBills"));
+  assert.equal((snapshotLoader.match(/\.abortSignal\(freshSignal\)/g) ?? []).length, 13,
+    "every engine table query carries an explicit fresh signal so Next/React cannot memoize the second snapshot");
 });
 
 test("wording never presents expected or recommended amounts as cash, payments or transfers", () => {
